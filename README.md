@@ -62,7 +62,8 @@ layout, `/projA`, `/libs/projB`. Before converting, a pre-flight check reads the
 
 - **Content outside every project** (top-level folders and files, `/libs/notes.txt`, …) goes
   to an extra repository `OUTDIR/<source>-other` when the projects are detected automatically.
-  The console names it (`content outside the projects (…) goes to repository …`). With
+  The console names it (`content outside the projects (…) goes to repository …`). Outside
+  folders that never held a file get no repository, only a `WARN:`. With
   `--project`, outside content is **not** migrated: each path is printed as `WARN:` and listed
   in the report.
 - Inside a project, everything that is not trunk and not a branch or tag (files next to
@@ -85,6 +86,9 @@ and `NONE`, and `<source>-other` for content outside the projects.
 ## Branches and tags
 
 Branch and tag roots come from the copy history (also nested, deleted, created by `svn mkdir`).
+A folder made with `svn mkdir` in `branches/` or `tags/` groups branches when whole trunks or
+branches were copied into it. With files of its own and only parts copied into it, it is one
+branch or tag itself (`WARN:` names it).
 Names that git cannot store get a legal name; names that would collide (`release 2.0` and
 `release-2.0`, a branch named `main`, `a` next to `a/b`) get a unique one with `-svn-r<rev>`.
 Every rename is printed and listed in the report.

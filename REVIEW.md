@@ -1,8 +1,39 @@
 # Review of the delivered toolkit
 
-Two rounds. Round 1 (2026-11-05) reviewed the delivered code and fixed what a read-through found.
+Three rounds. Round 1 (2026-11-05) reviewed the delivered code and fixed what a read-through found.
 Round 2 (2026-11-06) hunted for failure scenarios systematically, fixed them, and tested everything
-on Linux. Where the two disagree, round 2 is current.
+on Linux. Round 3 (2026-12-23) reviewed the round 2 changes. Where they disagree, the later round is
+current.
+
+# Round 3: review of the round 2 changes (2026-12-23)
+
+Four problems in the version published as `f8bebcc`. Each was reproduced with a test that fails on
+that version, then fixed.
+
+| Problem | Effect in `f8bebcc` | Now | Test |
+|---|---|---|---|
+| A versioned `.gitignore` that the converter lost and `add_merges.py` restored stayed in git after SVN deleted it or its folder | **Silent**: verification passed with a stale file | `add_merges.py` follows such files along every branch and applies later deletes and changes. `verify.py` accepts a `.gitignore` that SVN does not have only if it is an empty placeholder of an existing folder or the folder has `svn:ignore`, and a `.gitattributes` only at the root with git-lfs lines | `t_r03_*` |
+| A branch or tag made with `svn mkdir` or `svn import` was split up when a folder inside it was renamed or copied | **Silent**: git got one branch per copied folder, the other files went to `svn-outside-layout`, verification passed | It stays one branch or tag, and a `WARN:` names it. The same goes for a tag assembled from copied folders plus files of its own (before: one tag per folder) | `t_r04_mkdircopy`, `t_f06a_assembled` |
+| Empty folders outside the projects (for example an unused top-level `/branches`) got a `<source>-other` repository without commits | The run ended in FAILED, and a plain `--push OWNER/NAME` was refused | No repository for them, only a `WARN:` | `t_r05_emptyoutside` |
+| `add_merges.py` passed every ref name on one command line | "Argument list too long" at roughly 35,000 branches and tags | The names go through standard input | `t_r06_manyrefs` |
+
+**If you migrated a repository with `f8bebcc`,** its PASS did not rule out the first two problems.
+Run the migration again with the current version, or compare the branch list and the `.gitignore`
+files with SVN.
+
+Results of the fixed version (same Debian container as round 2):
+
+| Suite | Result |
+|---|---|
+| `py_compile` / `bash -n` on every file | clean |
+| `layout_tests.sh` | PASS |
+| `trigger_tests.sh` | 70/70 PASS (6 new scenarios, `t_f06a_assembled` changed to expect one tag) |
+| `run_tests.sh 5000` | PASS: 4,974/4,974 commit trees identical to SVN, every git commit mapped to an SVN revision, 4,974 notes, 123 SVN merges as git ancestry |
+
+On the 5,000-revision test data, `add_merges.py` of `f8bebcc` and the fixed one produce identical
+refs. The data has 125 merge records: 113 become merge commits, 10 merge commits that are already in
+the target's history, and 2 merge a branch that had no commits of its own yet, so git has nothing to
+record. The round 2 table below says 125 merges; running that version again gives 123.
 
 # Round 2: failure hunt, fixes and Linux tests (2026-11-06)
 
@@ -25,8 +56,8 @@ on Linux. Where the two disagree, round 2 is current.
 ## The rule now
 
 Every confirmed scenario is either fixed, or stops the run with a message that names the SVN paths
-and revisions involved and says what to do. Nothing in the list fails silently any more. Two items
-are deferred (see the end).
+and revisions involved and says what to do. Two items are deferred (see the end). (This section first
+said that nothing fails silently any more. That was wrong: round 3 found two silent cases.)
 
 ## What changed for users
 

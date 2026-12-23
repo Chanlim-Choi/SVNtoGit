@@ -317,7 +317,7 @@ t_f05_deltag() {   # F05: deleted tag and deleted branch are kept as svn-deleted
   report_has "$D" '1\.0-rc1' "the report does not list the deleted tag 1.0-rc1"
 }
 
-t_f06a_assembled() {   # F06a: tag assembled from several copies plus a file added directly in it
+t_f06a_assembled() {   # F06a: tag assembled from several copies plus a file added directly in it: one tag
   mk repo; layout
   mucc alice "Code and docs" mkdir trunk/src mkdir trunk/doc put "$(txt 'int main;\n')" trunk/src/main.c \
     put "$(txt 'doc\n')" trunk/doc/readme.txt
@@ -326,9 +326,11 @@ t_f06a_assembled() {   # F06a: tag assembled from several copies plus a file add
   s2g run "$TD/repo" "$TD/out" --authors "$A" --push-remote "$TD/remote.git"
   expect_pass
   local R=$TD/remote.git
-  need_file "$R" refs/tags/2.0/src main.c
-  need_file "$R" refs/tags/2.0/doc readme.txt
-  need_file "$R" svn-outside-layout tags/2.0/RELEASE-NOTES.txt 'notes 2.0'
+  need_file "$R" refs/tags/2.0 src/main.c 'int main;'
+  need_file "$R" refs/tags/2.0 doc/readme.txt doc
+  need_file "$R" refs/tags/2.0 RELEASE-NOTES.txt 'notes 2.0'
+  no_ref "$R" refs/heads/svn-outside-layout
+  logged 'WARN: .*/tags/2\.0 .*one branch/tag'
 }
 
 t_f06b_mkdir() {   # F06b: branch created by mkdir and tag created by import (no copy) become refs
@@ -1359,6 +1361,147 @@ t_r02_semicolon() {   # ';' in a branch name: notes name the right SVN path and 
   git -C "$R" fetch -q "$R" 'refs/notes/*:refs/notes/*' 2> /dev/null || true
   git -C "$R" notes --ref=svn show 'refs/heads/fix;1' | grep -qx 'SVN-Path: /branches/fix;1/\?' ||
     fail "the note of fix;1's tip does not name /branches/fix;1: $(git -C "$R" notes --ref=svn show 'refs/heads/fix;1' | grep SVN-Path)"
+}
+
+t_r03_ignoredel() {   # a versioned .gitignore the converter lost and add_merges.py restored, then deleted or changed in SVN
+  mk repo; layout
+  mucc alice "Folders with a .gitignore" mkdir trunk/src put "$(txt '*.o\n')" trunk/src/.gitignore put "$(txt 'a\n')" trunk/src/a.c \
+    mkdir trunk/keep put "$(txt '*.log\n')" trunk/keep/.gitignore put "$(txt 'k\n')" trunk/keep/k.c \
+    mkdir trunk/chg put "$(txt '*.v1\n')" trunk/chg/.gitignore put "$(txt 'c\n')" trunk/chg/c.c \
+    mkdir trunk/old put "$(txt '*.old\n')" trunk/old/.gitignore put "$(txt 'o\n')" trunk/old/o.c \
+    mkdir sandbox put "$(txt '*.pyc\n')" sandbox/.gitignore put "$(txt 'x\n')" sandbox/x.py mkdir docs put "$(txt 'd\n')" docs/d.txt
+  mucc bob "Folder properties" propset owner bob trunk/src propset owner bob trunk/keep propset owner bob trunk/chg \
+    propset owner bob trunk/old propset owner bob sandbox
+  mucc bob "Branch b1" cp 3 trunk branches/b1
+  mucc carol "Delete the folder" rm trunk/src
+  mucc carol "Delete only the .gitignore" rm trunk/keep/.gitignore
+  mucc carol "Change the .gitignore and a folder property at once" put "$(txt '*.v2\n')" trunk/chg/.gitignore propset owner carol trunk/chg
+  mucc carol "Rename a folder" mv trunk/old trunk/new
+  mucc carol "Delete a folder outside the layout" rm sandbox
+  mucc bob "Delete the folder on the branch too" rm branches/b1/src
+  mucc bob "Re-create it on trunk" mkdir trunk/src put "$(txt '*.obj\n')" trunk/src/.gitignore put "$(txt 'a2\n')" trunk/src/a.c
+  mucc bob "Edit" put "$(txt 'k2\n')" trunk/keep/k.c
+  s2g run "$TD/repo" "$TD/out" --authors "$A" --push-remote "$TD/remote.git"
+  expect_pass
+  local R=$TD/remote.git c
+  c=$(commit_of "$R" 5); no_file "$R" "$c" src/.gitignore
+  c=$(commit_of "$R" 7); need_file "$R" "$c" chg/.gitignore '*.v2'
+  no_file "$R" main keep/.gitignore
+  no_file "$R" main old/.gitignore
+  need_file "$R" main new/.gitignore '*.old'
+  need_file "$R" main chg/.gitignore '*.v2'
+  need_file "$R" main src/.gitignore '*.obj'
+  no_file "$R" svn-outside-layout sandbox/.gitignore
+  need_file "$R" svn-outside-layout docs/d.txt d
+  no_file "$R" refs/heads/b1 src/.gitignore
+  need_file "$R" refs/heads/b1 keep/.gitignore '*.log'
+  need_file "$R" refs/heads/b1 chg/.gitignore '*.v1'
+}
+
+t_r03_replacedel() {   # content add_merges.py repaired after an SVN replace, deleted later (trunk, branch, outside the layout)
+  mk repo; layout
+  mucc alice "Files" put "$(txt 'a\n')" trunk/a.txt put "$(txt 'x=1\n')" trunk/conf mkdir tools put "$(txt 'x=1\n')" tools/conf \
+    put "$(txt 't\n')" tools/t.txt
+  mucc alice "Replace the files by folders" rm trunk/conf mkdir trunk/conf put "$(txt '1\n')" trunk/conf/one.ini put "$(txt '2\n')" trunk/conf/two.ini \
+    rm tools/conf mkdir tools/conf put "$(txt '1\n')" tools/conf/one.ini put "$(txt '2\n')" tools/conf/two.ini
+  rlog 3 'R /trunk/conf'
+  mucc bob "Branch b1" cp 3 trunk branches/b1
+  mucc bob "Delete one file" rm trunk/conf/one.ini rm tools/conf/one.ini
+  mucc carol "Delete the folders" rm trunk/conf rm tools/conf
+  mucc carol "Delete it on the branch" rm branches/b1/conf
+  s2g run "$TD/repo" "$TD/out" --authors "$A" --push-remote "$TD/remote.git"
+  expect_pass
+  local R=$TD/remote.git p
+  for p in main refs/heads/b1; do
+    [ "$(paths "$R" "$p")" = a.txt ] || fail "$p holds $(paths "$R" "$p" | tr '\n' ' '), expected only a.txt"
+  done
+  [ "$(paths "$R" svn-outside-layout)" = tools/t.txt ] || fail "svn-outside-layout holds $(paths "$R" svn-outside-layout | tr '\n' ' ')"
+}
+
+t_r03_verifyghost() {   # verify.py fails on a .gitignore that SVN does not have and nothing in SVN explains
+  mk repo; layout
+  mucc alice "Add" put "$(txt 'a\n')" trunk/a.txt mkdir trunk/empty mkdir trunk/ign propset svn:ignore '*.tmp' trunk/ign \
+    put "$(txt 'i\n')" trunk/ign/i.txt
+  mucc alice "Edit" put "$(txt 'a2\n')" trunk/a.txt
+  s2g run "$TD/repo" "$TD/out" --authors "$A"
+  expect_pass
+  prj "$TD/out"
+  need_file "$G" main empty/.gitignore ''
+  need_file "$G" main ign/.gitignore '/*.tmp'
+  local p msg rc
+  for p in 'ghost/.gitignore' '.gitignore' 'ign/.gitattributes'; do   # one stray file at a time, then verify again
+    git clone -q --bare "$G" "$TD/g.git"
+    git -C "$TD/g.git" fetch -q "$G" 'refs/notes/*:refs/notes/*'
+    git clone -q "$TD/g.git" "$TD/w"
+    mkdir -p "$TD/w/$(dirname "$p")"; echo '*.stale' > "$TD/w/$p"
+    git -C "$TD/w" add -f "$p"
+    msg=$(git -C "$TD/w" log -1 --format=%B)
+    GIT_AUTHOR_NAME='Alice Able' GIT_AUTHOR_EMAIL=alice@test.invalid GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@test.invalid \
+      git -C "$TD/w" commit -q --amend --no-verify -m "$msg"
+    git -C "$TD/w" push -q -f origin HEAD:main
+    rc=0; python3 -I "$HERE/verify.py" "$U" "$TD/g.git" "$D/meta/log.json" --layout "$D/layout.json" > "$TD/v.log" 2>&1 || rc=$?
+    [ $rc != 0 ] && grep -qF "trunk vs /trunk" "$TD/v.log" && grep -qF "$p" "$TD/v.log" ||
+      fail "verify.py does not report the stray $p on main: $(grep -E 'FAIL|RESULT' "$TD/v.log" | tr '\n' ' ')"
+    rm -rf "$TD/g.git" "$TD/w"
+  done
+}
+
+t_r04_mkdircopy() {   # branch made by mkdir, then a folder renamed or copied inside it: still one branch
+  mk repo; layout
+  mucc alice "Code" mkdir trunk/lib put "$(txt 'l\n')" trunk/lib/l.c put "$(txt 'a\n')" trunk/a.txt
+  mucc bob "Branch by mkdir" mkdir branches/manual mkdir branches/manual/src put "$(txt 's\n')" branches/manual/src/s.c \
+    put "$(txt 'm\n')" branches/manual/m.txt
+  mucc bob "Rename a folder on it" mv branches/manual/src branches/manual/core
+  rlog 4 'A /branches/manual/core \(from /branches/manual/src:3\)'
+  mucc bob "Copy a trunk folder into it" cp 2 trunk/lib branches/manual/lib
+  mucc bob "More work" put "$(txt 'm2\n')" branches/manual/m.txt
+  # containers stay containers: branches of the whole trunk, a renamed branch, branches of a subfolder
+  mucc carol "User branch" mkdir branches/users cp 2 trunk branches/users/carol
+  mucc carol "Note in the container" put "$(txt 'n\n')" branches/users/README.txt
+  mucc carol "Rename the user branch" mv branches/users/carol branches/users/caz
+  mucc carol "Branch of a subfolder" mkdir branches/mods cp 2 trunk/lib branches/mods/lib-fix
+  s2g run "$TD/repo" "$TD/out" --authors "$A" --push-remote "$TD/remote.git"
+  expect_pass
+  local R=$TD/remote.git
+  need_file "$R" refs/heads/manual m.txt m2
+  need_file "$R" refs/heads/manual core/s.c s
+  need_file "$R" refs/heads/manual lib/l.c l
+  no_ref "$R" 'refs/heads/manual/.*'
+  need_file "$R" refs/heads/users/caz a.txt a
+  need_file "$R" refs/heads/mods/lib-fix l.c l
+  need_ref "$R" 'refs/tags/svn-deleted/users/carol@[0-9]+'
+  need_file "$R" svn-outside-layout branches/users/README.txt n
+  if paths "$R" svn-outside-layout | grep -q '^branches/manual/'; then fail "files of branch manual are on svn-outside-layout"; fi
+  logged 'WARN: .*/branches/manual .*one branch' "no WARN that /branches/manual, which holds copied folders, is one branch"
+}
+
+t_r05_emptyoutside() {   # only empty folders outside the project: no <source>-other repository, a plain push target works
+  mk repo
+  mucc alice "Create" mkdir branches mkdir tags mkdir attic mkdir projA mkdir projA/trunk mkdir projA/branches mkdir projA/tags
+  mucc alice "Add" put "$(txt 'a\n')" projA/trunk/a.txt
+  s2g run "$TD/repo" "$TD/out" --authors "$A" --push-remote "$TD/remote.git"
+  expect_pass
+  logged 'WARN: .*empty.*/branches' "no WARN about the empty folder /branches outside the project"
+  need_file "$TD/remote.git" main a.txt a
+  if grep -q 'goes to repository' "$LOG"; then fail "an extra repository was made for empty folders"; fi
+}
+
+t_r06_manyrefs() {   # more ref names than fit on one command line, one of them a branch and a tag
+  mk repo; layout
+  mucc alice "Add" put "$(txt 'a\n')" trunk/a.txt
+  mucc alice "Edit" put "$(txt 'b\n')" trunk/a.txt
+  s2g run "$TD/repo" "$TD/out" --authors "$A"
+  expect_pass
+  prj "$TD/out"
+  local c n; c=$(git -C "$G" rev-parse main)
+  for n in $(seq 1 3000); do echo "create refs/tags/nightly-build-2015-01-01-with-a-long-name-$n $c"; done | git -C "$G" update-ref --stdin
+  git -C "$G" branch same main
+  GIT_COMMITTER_NAME=nobody GIT_COMMITTER_EMAIL=nobody@localhost git -C "$G" tag -a same -m "same name" main
+  # a small stack limits the argument list to 128 KiB (normally 2 MiB: about 35,000 refs)
+  ( ulimit -s 512; python3 -I "$HERE/add_merges.py" "$G" "$D/meta/log.json" --layout "$D/layout.json" ) > "$TD/am.log" 2>&1 ||
+    fail "add_merges.py failed with 3000 tags: $(tail -1 "$TD/am.log")"
+  [ "$(git -C "$G" for-each-ref refs/tags | wc -l)" = 3001 ] || fail "tags were lost"
+  grep -q '1 taggers' "$TD/am.log" || fail "the tag named like a branch was not rewritten: $(tail -1 "$TD/am.log")"
 }
 
 # ---------- runner -------------------------------------------------------------------------------------

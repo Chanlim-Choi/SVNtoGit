@@ -1,8 +1,8 @@
 # Test results
 
-> These are the results delivered with the toolkit, before either review round. Current results
-> (Linux container, `run_tests.sh 5000`, `layout_tests.sh`, and 64 scenarios in
-> `trigger_tests.sh`, all passing) are in `REVIEW.md`, under "Round 2", "Test results".
+> These are the results delivered with the toolkit, before any review round. Current results
+> (Linux container, `run_tests.sh 5000`, `layout_tests.sh`, and 70 scenarios in
+> `trigger_tests.sh`, all passing) are in `REVIEW.md`, under "Round 3".
 
 ## Test repository (synthetic, `gen_dump.py`)
 

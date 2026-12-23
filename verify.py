@@ -22,7 +22,7 @@ Checks
 Exit status 0 only if nothing outside the "info"/"explained" categories was found. The --json file is
 always written; a crash is recorded as the failing check "crashed".
 """
-import datetime, hashlib, json, os, random, re, stat, subprocess, sys, tempfile, traceback
+import bisect, datetime, hashlib, json, os, random, re, stat, subprocess, sys, tempfile, traceback
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote
@@ -55,7 +55,7 @@ def xml(b):   # svn info/ls --xml write svn:author raw (control or non-UTF-8 byt
 
 def setup():
     global url, repo, revs, REVLIST, REV, PROJECT, FLAT, BASE, EXCLUDE, REGION_REF, ROOT_AT, TRUNK
-    global N, JOBS, LFS_MIN, LFS_PATHS, AUTHORS, TMP, SKIP, SKIP_ANC, CANON, GITDIR
+    global N, JOBS, LFS_MIN, LFS_PATHS, AUTHORS, TMP, SKIP, SKIP_ANC, CANON, GITDIR, DIR_EVENTS, CONVERTED
     pos, o, a, i = [], {}, sys.argv[1:], 0
     while i < len(a):
         if a[i] in OPTS and i + 1 < len(a):
@@ -103,6 +103,12 @@ def setup():
     for p in SKIP:
         parts = p.split("/")
         SKIP_ANC.update("/".join(parts[:k]) for k in range(1, len(parts)))
+    DIR_EVENTS = {}     # svn path -> sorted revisions that log it (for folder_states)
+    for r in REVLIST:
+        for p in {p["path"].rstrip("/") for p in revs[r]["paths"] if p.get("kind") != "file"}:
+            DIR_EVENTS.setdefault(p, []).append(r)
+    CONVERTED = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "refs/notes/commits"],
+                               capture_output=True, env=env).returncode == 0     # svn-all-fast-export, not git svn
     GITDIR = run("git", "-C", repo, "rev-parse", "--absolute-git-dir").decode().strip()
     CANON = unquote(xml(run("svn", "info", "--xml", "--non-interactive", f"{url}@{REV}")).findtext("entry/url"))
 
@@ -176,8 +182,8 @@ def hash_file(p, size, want256):   # streamed (F28): git blob sha1, plus sha256 
     return h1.hexdigest(), h2.hexdigest() if h2 else None
 
 def svn_manifest(dst):
-    """path -> (mode, blob sha1, size, sha256 or None), empty dirs, path -> exported file"""
-    man, empty, local = {}, [], {}
+    """path -> (mode, blob sha1, size, sha256 or None), empty dirs, path -> exported file, all dirs"""
+    man, empty, local, dirs = {}, [], {}, set()
     for root, ds, fs in os.walk(dst):
         ds[:] = [d for d in ds if d.lower() != ".git"]
         fs = [f for f in fs if f.lower() != ".git"]
@@ -186,6 +192,7 @@ def svn_manifest(dst):
                 fs.append(d); ds.remove(d)
         rr = os.path.relpath(root, dst).replace(os.sep, "/")
         rr = "" if rr == "." else rr + "/"
+        dirs.add(rr.rstrip("/"))
         if not ds and not fs and root != dst:
             empty.append(rr.rstrip("/"))
         for fn in fs:
@@ -198,13 +205,13 @@ def svn_manifest(dst):
                 h1, h2 = hash_file(p, st.st_size, rel in LFS_PATHS or st.st_size >= LFS_MIN)
                 man[rel] = ("100755" if st.st_mode & 0o111 else "100644", h1, st.st_size, h2)
                 local[rel] = p
-    return man, empty, local
+    return man, empty, local, dirs
 
-def eol_styles(paths, rev):
-    """svn path -> svn:eol-style at rev, for the paths that have one"""
+def propget(name, paths, rev):
+    """svn path -> value of property `name` at rev, for the paths that have it"""
     out = {}
     for i in range(0, len(paths), 100):
-        r = subprocess.run(["svn", "propget", "--xml", "--non-interactive", "-r", str(rev), "svn:eol-style"]
+        r = subprocess.run(["svn", "propget", "--xml", "--non-interactive", "-r", str(rev), name]
                            + [svn_url(p, rev) for p in paths[i:i + 100]], capture_output=True, env=env)
         try:
             targets = xml(r.stdout).iter("target")
@@ -303,7 +310,7 @@ def explained(diff, s, g, local, rev, svn_base, td, ev):
             if attr_lines(f.read()) == attr_lines(cat_batch([g[a][1]])[g[a][1]]):
                 ok.add(a); ev.append(("stat", "root .gitattributes identical apart from git lfs lines", 1))
     rest = [p for p in same if p not in ok]
-    styles = eol_styles([f"{svn_base}/{p}" for p in rest], rev) if rest else {}
+    styles = propget("svn:eol-style", [f"{svn_base}/{p}" for p in rest], rev) if rest else {}
     rest = [p for p in rest if styles.get(f"{svn_base}/{p}")]
     if rest:
         gb = sorted({g[p][1] for p in rest if p not in lfs_obj})
@@ -321,6 +328,47 @@ def explained(diff, s, g, local, rev, svn_base, td, ev):
                     ok.add(p); ev.append(("eol", f"{svn_base}/{p}", rev))
     return ok
 
+FOLDER = {}     # (svn folder, revision of its last change) -> (exists, has svn:ignore)
+def folder_states(paths, rev, known):
+    """svn folder -> (exists, has svn:ignore) at rev; `known` folders exist. A folder can only change in a
+    revision that logs it or a folder above it, so one svn call serves every commit up to the next change"""
+    key = {}
+    for p in paths:
+        parts, v = p.split("/"), 0
+        for i in range(1, len(parts) + 1):
+            e = DIR_EVENTS.get("/".join(parts[:i]), ())
+            k = bisect.bisect_right(e, rev)
+            v = max(v, e[k - 1] if k else 0)
+        key[p] = (p, v)
+    todo = [p for p in paths if key[p] not in FOLDER]
+    there = [p for p in todo if p in known or svn_ls(p, rev) is not None]
+    ign = propget("svn:ignore", there, rev) if there else {}
+    for p in todo:
+        FOLDER[key[p]] = (p in there, p in ign)
+    return {p: FOLDER[key[p]] for p in paths}
+
+def generated(g, s, dirs, svn_base, rev):
+    """the .gitignore/.gitattributes files of git tree g that SVN does not have and the migration wrote:
+    .gitignore from svn:ignore or empty (keeps an empty folder), root .gitattributes with git lfs lines only"""
+    ok, ask = set(), {}
+    for p, (_, sha, size) in g.items():
+        d, _, n = p.rpartition("/")
+        if p in s or n not in (".gitignore", ".gitattributes"):
+            continue
+        if n == ".gitattributes":
+            if not d and size <= 1 << 20 and not attr_lines(cat_batch([sha])[sha]):
+                ok.add(p)
+        elif not CONVERTED:     # git svn: main's .gitignore is `git svn show-ignore` for all folders
+            ok.add(p)
+        elif not size and d in dirs:
+            ok.add(p)
+        else:
+            ask[p] = f"{svn_base}/{d}".rstrip("/")
+    if ask:
+        st = folder_states(sorted(set(ask.values())), rev, {f"{svn_base}/{d}".rstrip("/") for d in dirs})
+        ok |= {p for p, d in ask.items() if st[d][0] and (st[d][1] or not g[p][2])}
+    return ok
+
 def compare(label, items, rev, ref, svn_base):
     """SVN content (export items at rev) vs the whole git tree of ref -> (identical, events)"""
     ev = []
@@ -332,12 +380,11 @@ def compare(label, items, rev, ref, svn_base):
             ev.append(("bad", "tree", f"{label}: cannot export {svn_base or '/'}@{rev}: {last_line(e.stderr)}"))
             return False, ev
         try:
-            s, empty, local = svn_manifest(dst)
+            s, empty, local, dirs = svn_manifest(dst)
             g = git_manifest(ref)
             placeholders = {p.rpartition("/")[0] for p in g if p.rpartition("/")[2] == ".gitignore"}
-            # .gitignore files generated from svn:ignore or kept for empty dirs, and the .gitattributes
-            # written by git lfs, are not SVN content
-            g = {p: v for p, v in g.items() if p in s or p.rpartition("/")[2] not in (".gitignore", ".gitattributes")}
+            made = generated(g, s, dirs, svn_base, rev)     # any other extra file is an error
+            g = {p: v for p, v in g.items() if p not in made}
             lost = [d for d in empty if d not in placeholders]
             if lost:
                 ev.append(("bad", "info: empty dirs not preserved (git cannot store them)",

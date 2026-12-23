@@ -13,8 +13,8 @@ non-root project belongs to that project. Without any project it prints NONE.
 
 Branch/tag roots: folders under P/branches or P/tags that were the target of a copy (also when
 branches/, tags/ or the project folder was copied as a whole), plus folders created directly in
-P/branches or P/tags without a copy that never hold a root below them. A root inside another root
-is content of the outer one. Git names are sanitized and made unique; every rename is printed to
+P/branches or P/tags without a copy, unless they only group other branches/tags (see own_branches).
+A root inside another root is content of the outer one. Git names are sanitized and made unique; every rename is printed to
 stderr ("kind/name -> gitname"). Paths with a `.git` component are never migrated. Content of a
 project that is not trunk and not in a root (files in the project folder or in branches/ and
 tags/, other folders) goes to branch svn-outside-layout. When the project folder, a folder above
@@ -160,6 +160,7 @@ def children(d, rev):
 
 COPIES = [(p, e[0], e[2], e[3]) for p in PATHS for e in EV[p]
           if e[1] in ("A", "R") and e[2] is not None and ev_dir(p, e)]
+ONE_BRANCH = {}                 # svn folder -> copied folders in it that are its content (own_branches)
 PROJECT_COPIES = []             # (new project folder, rev, project copied, its revision)
 
 
@@ -221,6 +222,37 @@ def rx(s):
     return "".join(out)
 
 
+def own_branches(P, kind, made, copied):
+    """The folders in `made` (created directly in branches/ or tags/ without a copy) that are a branch/tag
+    themselves although folders were copied into them -> {name: [copied folders below it]}. A folder only
+    groups branches when a whole trunk, branch or tag was copied into it. When just parts were copied (a
+    folder renamed inside it, a subfolder of trunk), files of its own decide: with them it is one branch
+    or tag that holds those folders, without them each copied folder is a branch of a subfolder."""
+    base, out = P + "/" + kind, {}
+    whole = {"%s/%s/%s" % (P, k, n) for k in ("branches", "tags") for n in
+             {q[len(P + "/" + k) + 1:].split("/")[0] for q in below(P + "/" + k)}}
+    for f in sorted(made):
+        top = base + "/" + f
+        inner = sorted(n for n in copied if n.startswith(f + "/"))
+        if not inner:
+            continue
+        srcs = {n: [e[2] for e in EV.get(base + "/" + n, ()) if e[1] in ("A", "R") and e[2] is not None] for n in inner}
+        strong, changed = set(), True
+        while changed:                         # a copy of a branch below f (e.g. its rename) is a branch too
+            changed = False
+            for n in inner:
+                if n not in strong and any(x.rsplit("/", 1)[-1] == "trunk" or x in whole
+                                           or x in {base + "/" + m for m in strong} for x in srcs[n]):
+                    strong.add(n)
+                    changed = True
+        if strong:
+            continue
+        targets = [base + "/" + n for n in inner]
+        if any(not is_dir(q) and not any(under(q, t) for t in targets) for q in below(top)):
+            out[f] = inner
+    return out
+
+
 def find_roots(P):
     """branch/tag roots of project folder P ('' for the root layout) ->
     ({(kind, name)}, {(kind, nested name): (kind, outer name)})"""
@@ -240,6 +272,11 @@ def find_roots(P):
         for t, r, _sp, _sr in COPIES:      # branches/tags (or a folder holding them) copied as a whole
             if under(base, t):
                 copied |= {(kind, n) for n, isdir in children(base, r).items() if isdir and not dotgit(n)}
+    for kind in ("branches", "tags"):
+        plain = {n for k, n in made if k == kind and (k, n) not in copied}
+        for f, inner in own_branches(P, kind, plain, {n for k, n in copied if k == kind}).items():
+            ONE_BRANCH["%s/%s/%s" % (P, kind, f)] = inner
+            copied -= {(kind, n) for n in inner}
     holders = {(k, n[:i]) for k, n in copied for i in range(len(n)) if n[i] == "/"}
     roots = copied | (made - holders)
     nested = {}
@@ -406,6 +443,9 @@ if A.preflight:
                                 "folded into %s" % (path[kn], c, path[outer], c, ", ".join(
                                     "r%d-%s" % (a, "r%d" % b if b else "HEAD") for a, b, _ in ok) or "never",
                                     path[outer]))
+    for f, inner in sorted(ONE_BRANCH.items()):
+        warn.append("WARN: %s was created without a copy and holds files and copied folders (%s): migrated as one "
+                    "branch/tag, not as one per folder" % (f, ", ".join(inner[:3]) + (", ..." if len(inner) > 3 else "")))
     for m in M:
         if m not in projs and not any(under(p, join(m, "trunk")) for p in PATHS):
             warn.append("WARN: %s never had a lowercase trunk folder: check the project path and its case" % m)
@@ -437,6 +477,23 @@ if A.preflight:
             if g not in outside:
                 outside.append(g)
         outside.sort()
+        # folders that never held a file or a copy: nothing to put into a repository of their own (the
+        # converter does not even make a commit for an empty trunk, branches or tags folder)
+        bare = []
+        for g in outside:
+            ps = [p for p in [g] + below(g) if p in EV and not any(under(p, m) for m in M)]
+            if not all(is_dir(p) and all(e[2] is None for e in EV[p]) for p in ps):
+                continue
+            inside = set(ps)
+            props = {n for r in {e[0] for p in ps for e in EV[p]} for x in revs[r]["paths"]
+                     if x.get("props") and norm(x["path"]) in inside for n in x["props"]}
+            if not props or all(p.rsplit("/", 1)[-1] in LAYOUT for p in ps):
+                bare.append(g)
+                if not A.explicit:
+                    warn.append("WARN: not migrated: empty folder outside the projects: %s%s" % (
+                        g, " (its properties %s are listed nowhere else)" % ", ".join(sorted(props)) if props else ""))
+        if not A.explicit:
+            outside = [g for g in outside if g not in bare]
         if A.explicit:
             warn += ["WARN: not migrated (outside the selected project): %s" % g for g in outside]
     print("\n".join(stop + warn + ["OUTSIDE: " + g for g in outside]))

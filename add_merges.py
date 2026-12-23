@@ -74,10 +74,11 @@ def is_git_path(p):
 # ---------- export the stream (no file contents) and parse it ------------------------
 # Full ref names, not --branches --tags: with those, a tag named like a branch (refs/tags/x next to
 # refs/heads/x) is silently left out of the stream and keeps the old, un-rewritten history alive.
-EXPORT_REFS = git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags").decode().split()
+# They go through stdin: tens of thousands of names do not fit on a command line.
+EXPORT_REFS = git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags")
 raw = subprocess.run([*G, "fast-export", "--no-data", "--signed-tags=strip", "--tag-of-filtered-object=rewrite",
                       "--reencode=no", "--mark-tags", "--show-original-ids", "--topo-order",
-                      *EXPORT_REFS], capture_output=True, check=True, env=env).stdout
+                      "--stdin"], input=EXPORT_REFS, capture_output=True, check=True, env=env).stdout
 START = (b"commit ", b"tag ", b"reset ", b"feature ", b"progress ", b"checkpoint", b"done", b"blob")
 OPS = (b"M ", b"D ", b"R ", b"C ", b"N ", b"deleteall")
 blocks, cur, pos = [], None, 0
@@ -416,17 +417,17 @@ if SVN_URL:
             shutil.rmtree(td)
             repairs[sha] += ops
     print(f"replace repairs: {len(repairs)} commits")
-for s, ops in repairs.items():
-    orig_b[s]["ops"] += ops
 
-# ---------- versioned .gitignore files (F25) ---------------------------------------------------
+# ---------- versioned .gitignore files (F25) and content the converter's trees lack ------------
 # svn-all-fast-export --svn-ignore rewrites or deletes a folder's .gitignore whenever the folder's
 # properties change (svn:ignore, the svn:mergeinfo of a merge, ...): a .gitignore that is versioned in
-# SVN gets its SVN content back
+# SVN gets its SVN content back. The converter's own trees do not know about such a file (nor about files
+# added by a replace repair), so a later delete or change in SVN gives no file op for it: `own` follows
+# these files along each line of history and applies that delete or change.
 XML_BAD = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-def svn_files(paths, r):
-    """the svn paths that are files at revision r"""
-    out = set()
+def svn_kinds(paths, r):
+    """svn path -> "file" or "dir", for the paths that exist at revision r"""
+    out = {}
     for i in range(0, len(paths), 100):
         x = subprocess.run(["svn", "info", "--xml", "--non-interactive", "-r", str(r)]
                            + [f"{SVN_URL}{urllib.parse.quote(p)}@{r}" for p in paths[i:i + 100]], capture_output=True, env=env)
@@ -437,49 +438,126 @@ def svn_files(paths, r):
         root = urllib.parse.unquote(SVN_URL)
         for e in ents:
             u = urllib.parse.unquote(e.findtext("url") or "")
-            if e.get("kind") == "file" and u.startswith(root + "/"):
-                out.add(u[len(root):])
+            if u.startswith(root + "/"):
+                out[u[len(root):]] = e.get("kind")
     return out
 
-kept_ignores = 0
-if SVN_URL and any(p["path"].rstrip("/").rsplit("/", 1)[-1] == ".gitignore" for v in revs.values() for p in v["paths"]):
-    for b in commits_b:
-        s, last = b["orig"], {}
+def svn_blob(sp, r):
+    """(mode, blob id) of the svn file sp at revision r"""
+    td = tempfile.mkdtemp(prefix="gitignore-")
+    dst = os.path.join(td, "x")
+    x = subprocess.run(["svn", "export", "-q", "--non-interactive", "--ignore-keywords", "-r", str(r),
+                        f"{SVN_URL}{urllib.parse.quote(sp)}@{r}", dst], capture_output=True, env=env)
+    if x.returncode:
+        sys.exit(f"ERROR: cannot export {sp}@{r}: " + x.stderr.decode("utf-8", "replace").strip())
+    if os.path.islink(dst):
+        res = b"120000", git("hash-object", "-w", "--stdin", input=os.fsencode(os.readlink(dst))).strip()
+    else:
+        res = (b"100755" if os.stat(dst).st_mode & 0o111 else b"100644",
+               git("hash-object", "-w", "--no-filters", dst).strip())
+    shutil.rmtree(td)
+    return res
+
+def bunder(p, d):
+    return p == d or p.startswith(d + b"/")
+
+def parse_op(l):
+    """(git path, blob id or None for a delete) of an M or D line, None for any other op"""
+    if l.startswith(b"M "):
+        f = l.rstrip(b"\n").split(b" ", 3)
+        return unquote(f[3]), f[2]
+    return (unquote(l[2:].rstrip(b"\n")), None) if l.startswith(b"D ") else None
+
+def after_ops(files, ops):
+    """files without those that the ops delete, write or replace"""
+    for l in ops:
+        if l.startswith(b"deleteall"):
+            return {}
+        op = parse_op(l)
+        if op and files:
+            files = {f: v for f, v in files.items() if not bunder(f, op[0]) and (op[1] is None or not bunder(op[0], f))}
+    return files
+
+def is_ignore(p):
+    return p.rsplit("/" if isinstance(p, str) else b"/", 1)[-1] in (".gitignore", b".gitignore")
+
+kept_ignores = dropped_own = changed_own = 0
+versioned = any(is_ignore(p["path"].rstrip("/")) for v in revs.values() for p in v["paths"])
+if SVN_URL and (versioned or repairs):
+    touched = {}     # revision -> svn paths deleted, replaced or (folders, .gitignore files) added or changed in it
+    for r in sorted(revs):
+        t = {p["path"].rstrip("/") for p in revs[r]["paths"] if p.get("action") in ("D", "R") or is_ignore(p["path"])
+             or (p.get("action") == "A" and p.get("kind") != "file")}
+        if t:
+            touched[r] = t
+    touched_revs = sorted(touched)
+    # commit -> {git path: (mode, blob, generated)}: files of the rewritten tree that the converter's tree lacks
+    # or has with other content; generated = a .gitignore SVN does not have (it lives as long as its folder)
+    own = {}
+    base_of = {}     # commit -> svn path its git paths are relative to
+    for b in commits_b:                        # topological order: parents come first
+        s, par, fixes = b["orig"], fp.get(b["orig"]), repairs.get(b["orig"], [])
+        mine = after_ops(own.get(par, {}), b["ops"] + fixes)
+        if fixes:
+            mine = dict(mine)                  # the parent's dict is shared
+        for l in fixes:
+            op = parse_op(l)
+            if op and op[1] is None:
+                mine = {f: v for f, v in mine.items() if not bunder(f, op[0])}
+            elif op and not is_ignore(op[0]):  # .gitignore files: below
+                mine[op[0]] = (l.split(b" ", 2)[1], op[1], False)
+        b["ops"] += fixes
         if s not in rev_of:
-            continue
-        for l in b["ops"]:                     # the last op on each .gitignore path wins
-            if l.startswith(b"M "):
-                f = l.rstrip(b"\n").split(b" ", 3)
-                gp, blob = unquote(f[3]), f[2]
-            elif l.startswith(b"D "):
-                gp, blob = unquote(l[2:].rstrip(b"\n")), None
-            else:
-                continue
-            if gp.rsplit(b"/", 1)[-1] == b".gitignore":
-                last[gp] = blob
-        if not last:
+            own[s], base_of[s] = mine, base_of.get(par)
             continue
         r, path = rev_of[s], path_of[s]
-        top = path if not FLAT and (path == TRUNK or path in ROOTS) else BASE
-        svnp = {top + "/" + gp.decode("utf-8", "surrogateescape"): gp for gp in last}
-        for sp in sorted(svn_files(sorted(svnp), r)):
-            gp = svnp[sp]
-            td = tempfile.mkdtemp(prefix="gitignore-")
-            dst = os.path.join(td, "x")
-            x = subprocess.run(["svn", "export", "-q", "--non-interactive", "--ignore-keywords", "-r", str(r),
-                                f"{SVN_URL}{urllib.parse.quote(sp)}@{r}", dst], capture_output=True, env=env)
-            if x.returncode:
-                sys.exit(f"ERROR: cannot export {sp}@{r}: " + x.stderr.decode("utf-8", "replace").strip())
-            if os.path.islink(dst):
-                mode, h = b"120000", git("hash-object", "-w", "--stdin", input=os.fsencode(os.readlink(dst))).strip()
-            else:
-                mode = b"100755" if os.stat(dst).st_mode & 0o111 else b"100644"
-                h = git("hash-object", "-w", "--no-filters", dst).strip()
-            shutil.rmtree(td)
-            if last[gp] != h:
-                b["ops"].append(b"M " + mode + b" " + h + b" " + cquote(gp) + b"\n")
-                kept_ignores += 1
-    print(f"versioned .gitignore files restored after the converter's svn:ignore handling: {kept_ignores}")
+        top = base_of[s] = path if not FLAT and (path == TRUNK or path in ROOTS) else BASE
+        same_line = base_of.get(par) == top and par in rev_of
+        def svn_of(gp):
+            return top + "/" + gp.decode("utf-8", "surrogateescape")
+        if mine:                               # what did SVN do to these files since the parent commit?
+            check = list(mine)
+            if same_line:
+                hit = set().union(*(touched[x] for x in touched_revs[bisect.bisect_right(touched_revs, rev_of[par]):
+                                                                     bisect.bisect_right(touched_revs, r)]))
+                check = [gp for gp in mine for sp in [svn_of(gp) + "/"] if hit and any(
+                    sp[:i] in hit for i in range(len(top) + 1, len(sp)) if sp[i] == "/")]
+            if check:
+                want = {gp: svn_of(gp).rpartition("/")[0] if mine[gp][2] else svn_of(gp) for gp in check}
+                kinds = svn_kinds(sorted(set(want.values()) - {top}), r)
+                mine = dict(mine)
+                for gp in sorted(check):
+                    if want[gp] != top and kinds.get(want[gp]) != ("dir" if mine[gp][2] else "file"):
+                        b["ops"].append(b"D " + cquote(gp) + b"\n")
+                        del mine[gp]; dropped_own += 1
+                    elif is_ignore(gp) and same_line and not mine[gp][2]:
+                        new = svn_blob(want[gp], r)
+                        if new != mine[gp][:2]:
+                            b["ops"].append(b"M " + new[0] + b" " + new[1] + b" " + cquote(gp) + b"\n")
+                            mine[gp] = new + (False,); changed_own += 1
+        last = {}
+        if versioned or fixes:
+            for l in b["ops"]:                 # the last op on each .gitignore path wins
+                op = parse_op(l)
+                if op and is_ignore(op[0]) and op[0] not in mine:
+                    last[op[0]] = op[1]
+        repaired = {op[0] for op in map(parse_op, fixes) if op and op[1]}
+        kinds = svn_kinds(sorted(map(svn_of, last)), r) if last else {}
+        for gp, blob in sorted(last.items()):
+            if kinds.get(svn_of(gp)) == "file":
+                new = svn_blob(svn_of(gp), r)
+                if blob != new[1]:
+                    b["ops"].append(b"M " + new[0] + b" " + new[1] + b" " + cquote(gp) + b"\n")
+                    kept_ignores += 1
+                if blob != new[1] or gp in repaired:
+                    mine = {**mine, gp: new + (False,)}
+            elif blob and gp in repaired:
+                mine = {**mine, gp: (b"100644", blob, True)}
+        own[s] = mine
+    if versioned:
+        print(f"versioned .gitignore files restored after the converter's svn:ignore handling: {kept_ignores}")
+    if dropped_own or changed_own:
+        print(f"files the converter had lost, deleted or changed later in SVN: {dropped_own} deleted, {changed_own} changed")
 
 # ---------- placeholder identities ------------------------------------------------------
 fixed = defaultdict(int)
